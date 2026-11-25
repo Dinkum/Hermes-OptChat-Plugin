@@ -42,8 +42,8 @@ optchat:
   batching: "off"  # off | auto; quote "off" so YAML keeps it a string.
   # Shared summary/history unit: bytes -> 512 / 128000,
   # characters -> 500 / 125000, sentences -> 5 / 1250 by default.
-  chunk_limit: sentences  # bytes | characters | sentences; default: 5 sentences.
-  # Byte-mode target for event summaries; allow about 7.4% overshoot before retrying.
+  chunk_limit: bytes  # bytes | characters | sentences; default: strict UTF-8 bytes.
+  # Hard UTF-8 byte maximum for event summaries; no overshoot is accepted.
   node_bytes: 512
   # Byte-mode target for turn summaries; character/sentence targets remain 500/5.
   turn_node_bytes: 2048
@@ -68,7 +68,7 @@ optchat:
   settle_seconds: 300
   # Seconds to wait after a failed summary call before retrying.
   retry_seconds: 10
-  # Attempts to meet the selected chunk limit; retain the shortest result if needed.
+  # Attempts to meet the selected limit; invalid replies remain queued, never clipped.
   summary_tries: 5
   # Timeout in seconds for each summary-provider request.
   summary_timeout: 60
@@ -82,3 +82,9 @@ optchat:
   # Approximate fraction of the view kept as a stable head for cache reuse.
   # 0 disables splitting; valid values are from 0 up to, but not including, 1.
   cache_split: 0.3
+  # Seconds a chat must be idle (no turn, no summary work) before this Hermes app releases its memory,
+  # so another app (Desktop's backend, or the gateway Hermex uses) can continue the same chat.
+  # The releasing app reopens it on its next use. 0 never releases.
+  idle_release_seconds: 60
+  # A turn left open by an abnormal exit stops holding the chat after this many idle seconds.
+  idle_release_max_seconds: 900

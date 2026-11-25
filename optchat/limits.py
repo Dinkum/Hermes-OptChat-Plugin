@@ -25,8 +25,7 @@ class SummaryLimit:
 
     @property
     def maximum(self):
-        # The default byte target remains 512; allow about 7.4% overshoot (550).
-        return (self.target*550+511)//512 if self.unit == "bytes" else self.target
+        return self.target
 
     @property
     def output_bytes(self):
@@ -40,26 +39,9 @@ class SummaryLimit:
     def accepts(self, text):
         return bool(text.strip()) and self.measure(text) <= self.maximum
 
-    def can_copy(self, text):
-        return self.accepts(text) and len(text.encode("utf-8")) <= MAX_HISTORY_BYTES
+    def can_copy(self, text, *, max_bytes=MAX_HISTORY_BYTES):
+        return self.accepts(text) and len(text.encode("utf-8")) <= min(MAX_HISTORY_BYTES,max_bytes)
 
-    def clip(self, text):
-        if self.unit == "bytes":
-            return text.encode("utf-8")[:self.target].decode("utf-8",errors="ignore")
-        if self.unit == "characters":
-            return text[:self.target]
-        ends = list(SENTENCE_END.finditer(text))
-        return text[:ends[self.target-1].end()] if len(ends) >= self.target else text
-
-    def fallback(self, source, address):
-        label = f"[summary unavailable; zoom {address}] "
-        if self.unit in ("bytes","characters"):
-            remaining = max(0,self.target-self.measure(label))
-            excerpt = SummaryLimit(self.unit,remaining).clip(source)
-        else:
-            excerpt = self.clip(source)
-        text = label+excerpt
-        return text.encode("utf-8")[:MAX_HISTORY_BYTES//4].decode("utf-8",errors="ignore").strip()
 
     def prompt(self, prompt):
         if self.unit == "bytes":
@@ -76,6 +58,14 @@ class SummaryLimit:
         return scale+f"{action} into one line, in at most {self.target} {self.unit}{detail}:\n{source}"
 
     def feedback(self, text):
-        tolerance = f" (accepted maximum {self.maximum})" if self.unit == "bytes" else ""
-        return (f"That line is {self.measure(text)} {self.unit}; the target is {self.target}{tolerance}. "
-                "Rewrite the original source more concisely, preserving its essential facts and references.")
+        actual = self.measure(text)
+        feedback = (f"That line is {actual} {self.unit}; the hard maximum is {self.target}. "
+                    "Rewrite the whole line for the original source, cutting the least valuable details.")
+        if self.unit == "bytes":
+            # Correct the observed overestimate with a safety margin; stored
+            # acceptance still uses the configured ceiling, not this retry goal.
+            goal = max(1,self.target*self.target*9//(max(1,actual)*10))
+            prefix = text.encode("utf-8")[:goal].decode("utf-8",errors="ignore")
+            feedback += (f"\nAim for at most {goal} UTF-8 bytes on this rewrite, below the hard ceiling. "
+                         f"Finish before this boundary:\n{prefix}| <- LIMIT")
+        return feedback

@@ -14,13 +14,14 @@ TURN_COMPACT = Path(__file__).with_name("compact-turn.txt").read_text()
 
 
 class Worker:
-    def __init__(self, store, settings, summarize, *, on_close=None):
+    def __init__(self, store, settings, summarize, *, on_close=None, start=True):
         self.store, self.settings, self.summarize = store, settings, summarize
         self.store.configure(settings)
         self.on_close = on_close
         self.changed = threading.Condition()
         self.wake = threading.Event()
         self.stop = threading.Event()
+        self.closed = threading.Event()  # set once its store is closed and the archive lock released
         self.errors = {}
         self.busy = set()
         self.snapshots = {}
@@ -28,15 +29,16 @@ class Worker:
         self.context_head = None
         self.claim = threading.Lock()
         self.waiters = 0
+        self.completed_nodes = 0
         from agent.memory_provider import spawn_context_thread
         leaves = [(f"leaf-{k}","leaf") for k in range(settings.summary_concurrency)]
         if settings.batching == "auto":
             lanes = [(f"batch-{k}",None) for k in range(settings.summary_concurrency)]
         else:
             lanes = leaves+[(f"parent-{k}","parent") for k in range(settings.merge_lanes)]
-        self.running = len(lanes)
+        self.running = len(lanes) if start else 0
         self.threads = [spawn_context_thread(lambda lane=lane,kind=kind:self.run(lane,kind),name="optchat-"+lane)
-                        for lane,kind in lanes]
+                        for lane,kind in lanes] if start else []
         for thread in self.threads:
             thread.start()
 
@@ -48,6 +50,30 @@ class Worker:
         if self.store.settings.compression_policy == "on_demand" and self.store.history_end is not None:
             self.store.prepare(self.store.history_end)
         self.wake.set()
+
+    def save_node(self, start, n, text, metrics):
+        if not self.store.can_copy(text):
+            raise RuntimeError("Summary exceeds its configured length or framed-view byte allowance")
+        if self.store.save_node(start,n,text,metrics):
+            with self.changed:
+                self.completed_nodes += 1
+                self.changed.notify_all()
+
+    def check_cancelled(self, cancelled):
+        if cancelled is not None and cancelled():
+            raise KeyboardInterrupt("OptChat context preparation cancelled")
+        if self.stop.is_set():
+            raise RuntimeError("OptChat is shutting down")
+
+    def report_progress(self, progress, previous, *, ready=False):
+        with self.changed:
+            revision = self.completed_nodes
+        if progress is not None and revision > previous:
+            with self.store.lock:
+                pending = self.store.db.execute("SELECT count(*) FROM jobs").fetchone()[0]
+            state = "ready" if ready else "preparing"
+            progress(f"OptChat history {state}: {revision} summaries committed; {pending} pending nodes")
+        return revision
 
     @property
     def prompt(self):
@@ -70,8 +96,8 @@ class Worker:
     def build(self, start, n, source, kind=None):
         source = self.source(source,kind)
         limit = self.settings.summary_limit
-        if limit.can_copy(source):
-            self.store.save_node(start,n,source,{"free":True})
+        if self.store.can_copy(source):
+            self.save_node(start,n,source,{"free":True})
             return
         job = getattr(self,"snapshots",{}).get((start,n)) or self.description(start,n,source,kind,prepared=True)
         context = job.context
@@ -101,16 +127,22 @@ class Worker:
                        "model":result.model,"provider":result.provider,"usage":asdict(result.usage)}
             self.store.record_attempt(start,n,metrics)
             if not text:
-                if tries:
-                    break
-                fallback = limit.fallback(source,f"{start}+{n}")
-                self.store.save_node(start,n,fallback,{"fallback":"empty_response","tries":1})
-                return
+                raise RuntimeError("Summary provider returned empty text; original retained and job remains queued")
             tries.append(text)
-            if limit.accepts(text):
+            if self.store.can_copy(text):
                 break
-            messages = base+[{"role":"user","content":limit.feedback(text)}]
-        self.store.save_node(start,n,min(tries,key=lambda text:(limit.measure(text),size(text))),{"tries":len(tries)})
+            feedback = limit.feedback(text)
+            if size(text) > self.store.copy_limit:
+                feedback += f" It is {size(text)} UTF-8 bytes; the view allows at most {self.store.copy_limit} bytes per summary."
+            messages = base+[{"role":"assistant","content":text},{"role":"user","content":feedback}]
+        accepted = [text for text in tries if self.store.can_copy(text)]
+        if accepted:
+            self.save_node(start,n,min(accepted,key=lambda text:(limit.measure(text),size(text))),{"tries":len(tries)})
+        else:
+            raise RuntimeError(
+                f"Summary provider did not meet the configured length after {len(tries)} attempts; "
+                "original retained and job remains queued"
+            )
 
     def take_jobs(self, kind):
         """Claim a resource-bounded batch from one committed snapshot."""
@@ -120,17 +152,19 @@ class Worker:
         candidates = self.store.ready_jobs(kind,self.busy)
         if not candidates:
             return []
-        # Free nodes need no transport and can expose new parent jobs immediately.
-        for job in candidates:
-            if self.settings.summary_limit.can_copy(self.source(job[2],job[3])):
-                return [job]
         chosen, descriptions = [], []
         for job in sorted(candidates,key=lambda job:(job[0]+job[1],job[1])):
+            # Do cheap work at its chronological position, not ahead of every
+            # older model-backed job: large imports otherwise starve transport.
+            if self.store.can_copy(self.source(job[2],job[3])):
+                if not chosen:
+                    return [job]
+                continue
             description = self.description(*job)
             packed = descriptions+[description]
             if chosen and (size(encoded(batch.messages(packed,self.prompt))) > self.settings.batch_input_bytes
                            or sum(j.target_bytes+size(j.id)+64 for j in packed) > self.settings.batch_output_bytes):
-                continue
+                break
             chosen.append(job)
             descriptions.append(description)
             # A single huge job runs as a singleton; batching never truncates it.
@@ -177,8 +211,8 @@ class Worker:
         unresolved = []
         for job in jobs:
             text = texts.get(f"{job[0]}+{job[1]}")
-            if text and self.settings.summary_limit.accepts(text):
-                self.store.save_node(job[0],job[1],text,{"batch_id":batch_id})
+            if text and self.store.can_copy(text):
+                self.save_node(job[0],job[1],text,{"batch_id":batch_id})
             else:
                 unresolved.append(job)
         # Commit valid siblings first; repair only missing, duplicate or oversized items.
@@ -245,47 +279,76 @@ class Worker:
             self.wake.wait(1)
             self.wake.clear()
 
-    def settle(self, end):
+    def settle(self, end, *, progress=None, cancelled=None):
+        with self.changed:
+            observed = self.completed_nodes
+        self.check_cancelled(cancelled)
         self.store.seal(end)
         end = self.store.unit_end(end)
         self.store.prepare(end,next_message=True)
-        return self.wait_for_view(end)
+        return self.wait_for_view(end,progress=progress,cancelled=cancelled,_observed=observed)
 
-    def wait_for_view(self, end):
+    def wait_for_view(self, end, *, progress=None, cancelled=None, _observed=None):
+        if _observed is None:
+            with self.changed:
+                _observed = self.completed_nodes
         with self.claim:
             self.waiters += 1
         try:
-            return self.await_view(end)
+            return self.await_view(end,_observed,progress=progress,cancelled=cancelled)
         finally:
             with self.claim:
                 self.waiters -= 1
 
-    def await_view(self, end):
+    def await_view(self, end, observed, *, progress=None, cancelled=None):
         self.notify()
         deadline = time.monotonic()+self.settings.settle_seconds
+        reported = observed
+        fitted = None
         while True:
-            if self.stop.is_set():
-                raise RuntimeError("OptChat is shutting down")
-            with self.store.lock, self.store.db:
-                total = self.store.prepare(end)
-                unfit = total > self.store.view_budget
-                try:
-                    view = self.store.render(end)
-                    unfit = unfit or size(view) > self.store.byte_budget
-                    if not unfit:
-                        return view
-                except RuntimeError:
-                    pass
-                if unfit and self.store.ready_job() is None:
-                    raise RuntimeError("History budget is too small for the binary root cover; increase optchat.view_limit or reduce oversized summaries")
+            self.check_cancelled(cancelled)
+            reported = self.report_progress(progress,reported)
+            with self.changed:
+                revision = self.completed_nodes
+            ready = False
+            if fitted != revision:
+                with self.store.lock, self.store.db:
+                    # Nothing can improve this frozen prefix without a node
+                    # commit. Do not scan/measure megabytes on idle wait ticks.
+                    total = self.store.prepare(end,next_message=True)
+                    unfit = total > self.store.view_budget
+                    rendered_bytes = None
+                    try:
+                        view = self.store.render(end)
+                        rendered_bytes = size(view)
+                        unfit = unfit or rendered_bytes > self.store.byte_budget
+                        ready = not unfit
+                    except RuntimeError:
+                        pass
+                    if unfit and self.store.ready_job() is None:
+                        raise RuntimeError(
+                            f"History byte/length budget cannot fit the current binary cover "
+                            f"({rendered_bytes} bytes, budget {self.store.byte_budget}); "
+                            "migrate the cover to smaller byte-sized summaries "
+                            "in a new generation. Originals are retained."
+                        )
+                fitted = revision
+            if ready:
+                self.check_cancelled(cancelled)
+                self.report_progress(progress,reported,ready=True)
+                return view
             remaining = deadline-time.monotonic()
             if remaining <= 0:
-                raise RuntimeError("OptChat summaries did not settle: " + (self.error or "compactor backlog"))
+                with self.store.lock:
+                    pending = self.store.db.execute("SELECT count(*) FROM jobs").fetchone()[0]
+                raise RuntimeError(f"OptChat summaries did not settle: {pending} pending nodes; " + (self.error or "compactor backlog"))
             with self.changed:
                 self.changed.wait(min(remaining,0.25))
 
-    def ensure(self, start, n):
+    def ensure(self, start, n, *, progress=None, cancelled=None):
         """Build requested retrieval children without draining unrelated background work."""
+        with self.changed:
+            reported = self.completed_nodes
         with self.store.lock, self.store.db:
             if type(start) is not int or type(n) is not int or start < 0 or n < 1 or n & (n-1) or start % n or start+n > self.store.unit_count():
                 raise ValueError("Require an aligned id+n within the summary tree")
@@ -295,16 +358,20 @@ class Worker:
         with self.claim:
             self.waiters += 1
         try:
-            while not self.stop.is_set():
+            while True:
+                self.check_cancelled(cancelled)
+                reported = self.report_progress(progress,reported)
                 with self.store.lock:
-                    if self.store.node(start,n) is not None:
-                        return
+                    ready = self.store.node(start,n) is not None
+                if ready:
+                    self.check_cancelled(cancelled)
+                    self.report_progress(progress,reported,ready=True)
+                    return
                 remaining = deadline-time.monotonic()
                 if remaining <= 0:
                     raise RuntimeError("Retrieval summaries did not settle: "+(self.error or "compactor backlog"))
                 with self.changed:
                     self.changed.wait(min(remaining,0.25))
-            raise RuntimeError("OptChat is shutting down")
         finally:
             with self.claim:
                 self.waiters -= 1
@@ -328,5 +395,13 @@ class Worker:
         # The last exiting worker also releases ownership when a provider finishes
         # after close's deadline. Never unlock an archive with an active writer.
         self.store.close()
+        self.closed.set()
         if self.on_close:
             self.on_close(self)
+
+    def idle(self):
+        """No summary in flight, nobody waiting for one, and no ready summary job."""
+        with self.claim:
+            if self.busy or self.waiters:
+                return False
+        return self.store.ready_job(None,set()) is None
