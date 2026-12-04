@@ -20,7 +20,7 @@ def install(home, source=None):
     staging = home/(".optchat-install-"+uuid.uuid4().hex)
     published = False
     try:
-        shutil.copytree(source,staging,ignore=shutil.ignore_patterns("__pycache__","*.pyc"))
+        shutil.copytree(source,staging,ignore=shutil.ignore_patterns("__pycache__","*.pyc",".DS_Store"))
         target.parent.mkdir(parents=True,exist_ok=True)
         staging.rename(target)
         published = True

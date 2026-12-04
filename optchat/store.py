@@ -6,9 +6,11 @@ import json
 import sqlite3
 import threading
 import time
+from bisect import bisect_left
+from contextlib import closing
 from pathlib import Path
 
-from .limits import MAX_HISTORY_BYTES, measure
+from .limits import HISTORY_WRAPPER_BYTES, MAX_HISTORY_BYTES, framing, measure, utf8_prefix
 
 
 def encoded(value):
@@ -19,15 +21,47 @@ def size(text):
     return len(text.encode("utf-8"))
 
 
+def archive_directory(root, session):
+    return Path(root)/hashlib.sha256(session.encode()).hexdigest()
+
+
 def visible(content):
     if isinstance(content, str):
         return content
     if content is None:
         return ""
+    if isinstance(content,dict) and content.get("_multimodal") and isinstance(content.get("content"),list):
+        summary = content.get("text_summary")
+        return summary if isinstance(summary,str) and summary else visible(content["content"])
     if isinstance(content, list):
         return "\n".join(p.get("text", "") if p.get("type") in ("text", "input_text")
                          else f"[attachment: {p.get('type', 'unknown')}]" for p in content if isinstance(p, dict))
     return encoded(content)
+
+
+def require_aligned_range(start, n, end, message="Require an aligned id+n within the summary tree"):
+    if type(start) is not int or type(n) is not int or start < 0 or n < 1 or n & (n-1) or start % n or start+n > end:
+        raise ValueError(message)
+
+
+def hermes_tool_records(row):
+    row_id = row["id"]
+    if row.get("tool_calls"):
+        try:
+            calls = json.loads(row["tool_calls"])
+        except (TypeError,ValueError):
+            calls = row["tool_calls"]
+        if not isinstance(calls,list):
+            calls = [calls]
+        for index,call in enumerate(calls):
+            if isinstance(call,dict) and isinstance(call.get("id"),str) and call["id"] and isinstance(call.get("function"),dict):
+                yield "call:"+call["id"],"tool",call["function"]
+            else:
+                yield f"call-row:{row_id}:{index}","tool",call
+    if row["role"] == "tool":
+        call_id = row.get("tool_call_id")
+        source = "result:"+call_id if isinstance(call_id,str) and call_id else f"result-row:{row_id}"
+        yield source,"work" if row.get("tool_name") == "delegate_task" else "echo",None
 
 
 def leaf_text(db, boundary, start, raw=False):
@@ -109,7 +143,7 @@ class Store:
     def __init__(self, root, session, budget, settings=None):
         from .config import Settings
         self.settings = settings or Settings()
-        self.root = Path(root) / hashlib.sha256(session.encode()).hexdigest()
+        self.root = archive_directory(root,session)
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.lockfile = open(self.root / "writer.lock", "a+b")
         try:
@@ -148,6 +182,8 @@ class Store:
             CREATE TABLE IF NOT EXISTS view (start INTEGER PRIMARY KEY, n INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS summary_view (start INTEGER PRIMARY KEY, n INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS hidden_events (id INTEGER PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS hidden_units (id INTEGER PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS attempts (
                 id INTEGER PRIMARY KEY, start INTEGER, n INTEGER, date REAL, metrics TEXT);
             CREATE TABLE IF NOT EXISTS raw_activity (source TEXT PRIMARY KEY, payload TEXT NOT NULL);
@@ -185,9 +221,10 @@ class Store:
         # One writer holds the lock, so the count is kept in memory instead of scanning per append.
         self.total = self.db.execute("SELECT coalesce(max(id)+1,0) FROM events").fetchone()[0]
         self.leaf_total = self.db.execute("SELECT coalesce(max(id)+1,0) FROM leaves").fetchone()[0]
-        self.summary_completed_end = 0
+        self.summary_completed_end = None
         self.history_end = None
         self.plan_key = None
+        self.checked_view_budgets = None
         self.configured = False
         self.configure(self.settings)
 
@@ -211,11 +248,14 @@ class Store:
             initialized = self.db.execute("SELECT 1 FROM meta WHERE key='jobs_initialized'").fetchone()
             if settings.compression_policy == "eager" and (not initialized or policy != settings.compression_policy):
                 table = "events" if boundary == "event" else "leaves"
-                self.db.execute(f"INSERT OR IGNORE INTO jobs SELECT e.id,1 FROM {table} e LEFT JOIN nodes n ON n.start=e.id AND n.n=1 WHERE n.start IS NULL")
+                self.db.execute(f"""INSERT OR IGNORE INTO jobs SELECT e.id,1 FROM {table} e
+                    LEFT JOIN nodes n ON n.start=e.id AND n.n=1
+                    LEFT JOIN hidden_units h ON h.id=e.id WHERE n.start IS NULL AND h.id IS NULL""")
                 self.db.execute("""INSERT OR IGNORE INTO jobs SELECT a.start,a.n*2 FROM nodes a
                     JOIN nodes b ON b.start=a.start+a.n AND b.n=a.n
                     LEFT JOIN nodes p ON p.start=a.start AND p.n=a.n*2
-                    WHERE a.start % (a.n*2)=0 AND p.start IS NULL""")
+                    WHERE a.start % (a.n*2)=0 AND p.start IS NULL
+                        AND NOT EXISTS (SELECT 1 FROM hidden_units WHERE id>=a.start AND id<a.start+a.n*2)""")
             self.db.execute("INSERT OR REPLACE INTO meta VALUES ('compression_policy',?)",(settings.compression_policy,))
             self.db.execute("INSERT OR REPLACE INTO meta VALUES ('batching',?)",(settings.batching,))
             self.db.execute("INSERT OR REPLACE INTO meta VALUES ('chunk_limit',?)",(settings.chunk_limit,))
@@ -241,9 +281,11 @@ class Store:
         if self.settings.summary_boundary == "event":
             return event_end
         with self.lock:
-            if self.db.execute("SELECT 1 FROM leaves WHERE event_start<? AND event_stop>?",(event_end,event_end)).fetchone():
+            if self.db.execute("""SELECT 1 FROM leaves WHERE event_start<? AND event_stop>?
+                AND id NOT IN (SELECT id FROM hidden_units)""",(event_end,event_end)).fetchone():
                 raise RuntimeError("A sealed turn crosses the current input; archive boundary is inconsistent")
-            return self.db.execute("SELECT coalesce(max(id)+1,0) FROM leaves WHERE event_stop<=?",(event_end,)).fetchone()[0]
+            return self.db.execute("""SELECT coalesce(max(id)+1,0) FROM leaves WHERE event_stop<=?
+                AND id NOT IN (SELECT id FROM hidden_units)""",(event_end,)).fetchone()[0]
 
     def seal(self, end):
         """Seal prior turns, including a recovered interrupted turn, never the live suffix."""
@@ -252,17 +294,20 @@ class Store:
         from .chunks import turn_chunks
         with self.lock:
             with self.db:
-                start = self.db.execute("SELECT coalesce(max(event_stop),0) FROM leaves").fetchone()[0]
+                start = self.db.execute("""SELECT coalesce(max(event_stop),0) FROM leaves
+                    WHERE id NOT IN (SELECT id FROM hidden_units)""").fetchone()[0]
                 if end <= start:
                     return
                 active = self.db.execute("SELECT value FROM meta WHERE key='active_start'").fetchone()
                 active = int(active[0]) if active else end
-                events = [dict(r) for r in self.db.execute("SELECT * FROM events WHERE id>=? AND id<? ORDER BY id",(start,end))]
+                events = [dict(r) for r in self.db.execute("""SELECT * FROM events WHERE id>=? AND id<?
+                    AND id NOT IN (SELECT id FROM hidden_events) ORDER BY id""",(start,end))]
                 groups, group = [], []
                 for event in events:
                     # Imported history has no native turn journal. User rows are its best
                     # available boundaries; admitted live turns also include steering rows.
-                    if group and (event["id"] == active or event["kind"] == "user" and event["id"] < active):
+                    if group and (event["id"] != group[-1]["id"]+1 or event["id"] == active
+                                  or event["kind"] == "user" and event["id"] < active):
                         groups.append(group)
                         group = []
                     group.append(event)
@@ -305,23 +350,27 @@ class Store:
     def append(self, source, kind, text, payload=None, date=None):
         with self.lock:
             with self.db:
-                old = self.db.execute("SELECT id FROM events WHERE source=?", (source,)).fetchone()
-                if old:
-                    return old[0]
-                i = self.total
-                self.db.execute("INSERT INTO events VALUES (?,?,?,?,?,?)",
-                                (i, source, kind, text, encoded(payload), time.time() if date is None else date))
-                if kind in ("user","talk","echo","work"):
-                    from .images import capture
-                    capture(self.db,i,payload)
-                if self.settings.summary_boundary == "event":
-                    self.db.execute("INSERT INTO view VALUES (?,1)", (i,))
-                    if self.settings.compression_policy == "eager":
-                        self.db.execute("INSERT INTO jobs VALUES (?,1)",(i,))
-            self.total = i+1
-            if self.settings.summary_boundary == "event":
+                event_id = self.append_event(self.total,source,kind,text,payload,date)
+            if event_id == self.total:
+                self.total += 1
                 self.message_boundary()
-            return i
+            return event_id
+
+    def append_event(self, event_id, source, kind, text, payload, date):
+        """Insert under the caller's lock and transaction, using its pending count."""
+        old = self.db.execute("SELECT id FROM events WHERE source=?", (source,)).fetchone()
+        if old:
+            return old[0]
+        self.db.execute("INSERT INTO events VALUES (?,?,?,?,?,?)",
+                        (event_id,source,kind,text,encoded(payload),time.time() if date is None else date))
+        if kind in ("user","talk","echo","work"):
+            from .images import capture
+            capture(self.db,event_id,payload)
+        if self.settings.summary_boundary == "event":
+            self.db.execute("INSERT INTO view VALUES (?,1)",(event_id,))
+            if self.settings.compression_policy == "eager":
+                self.db.execute("INSERT INTO jobs VALUES (?,1)",(event_id,))
+        return event_id
 
     def message_boundary(self):
         if self.settings.compression_policy == "eager" and self.db.execute(
@@ -347,16 +396,23 @@ class Store:
     def parts(self):
         return [tuple(r) for r in self.db.execute("SELECT start,n FROM view ORDER BY start")]
 
-    def lines(self, end=None, ids=True, raw=None, *, summary=False):
+    def view_rows(self, table, end, raw):
+        event_raw = raw and self.settings.summary_boundary == "event"
+        source = "coalesce(c.text,e.kind||': '||e.text)" if event_raw else "c.text"
+        join = "LEFT JOIN events e ON v.n=1 AND e.id=v.start AND c.text IS NULL" if event_raw else ""
+        return self.db.execute(f"""SELECT v.start,v.n,{source},c.text IS NULL FROM {table} v
+            LEFT JOIN nodes c ON c.start=v.start AND c.n=v.n {join}
+            WHERE ? IS NULL OR v.start<? ORDER BY v.start""",(end,end)).fetchall()
+
+    def lines(self, end=None, ids=True, raw=None, *, summary=False, rows=None):
         with self.lock:
             raw = self.settings.compression_policy == "on_demand" if raw is None else raw
             out = []
             # Bulk-read complete view parts. Only a part crossing the requested
             # prefix boundary needs point lookups while descending its children.
             table = "summary_view" if summary else "view"
-            rows = self.db.execute(f"""SELECT v.start,v.n,c.text FROM {table} v
-                LEFT JOIN nodes c ON c.start=v.start AND c.n=v.n
-                WHERE ? IS NULL OR v.start<? ORDER BY v.start""",(end,end)).fetchall()
+            if rows is None:
+                rows = self.view_rows(table,end,raw)
             def add(start, n, text=None, fetched=False):
                 if end is not None and start >= end:
                     return
@@ -372,12 +428,31 @@ class Store:
                 if text is None:
                     raise RuntimeError("Summary not ready")
                 out.append((self.address(start,n) if ids else "") + " ".join(text.splitlines()))
-            for start, n, text in rows:
+            for start,n,text,_ in rows:
                 add(start,n,text,fetched=True)
             return out
 
     def render(self, end=None):
         return "<chat>\n" + "\n".join(self.lines(end)) + "\n</chat>"
+
+    def render_bounded(self, end):
+        """Recover legacy byte-heavy nodes without changing their stored text or addresses."""
+        lines = self.lines(end)
+        remaining = self.byte_budget-HISTORY_WRAPPER_BYTES-sum(size(line.split("|",1)[0])+2 for line in lines)
+        marker = "[excerpt; zoom for full text]"
+        if remaining < len(lines)*size(marker):
+            return None
+        result = []
+        for index,line in enumerate(lines):
+            address,text = line.split("|",1)
+            share = remaining//(len(lines)-index)
+            if size(text) > share:
+                text = utf8_prefix(text,share-size(marker)-1).rstrip()+" "+marker if share > size(marker) else marker
+            remaining -= size(text)
+            result.append(address+"|"+text)
+        if self.framing()+sum(map(self.line_cost,result)) > self.view_budget:
+            return None
+        return "<chat>\n"+"\n".join(result)+"\n</chat>"
 
     @property
     def view_budget(self):
@@ -388,7 +463,7 @@ class Store:
         return self.view_budget if self.settings.chunk_limit == "bytes" else MAX_HISTORY_BYTES
 
     def framing(self, unit=None):
-        return 1 if (unit or self.settings.chunk_limit) == "sentences" else 15
+        return framing(unit or self.settings.chunk_limit)
 
     def line_cost(self, text, unit=None):
         unit = unit or self.settings.chunk_limit
@@ -398,19 +473,29 @@ class Store:
         return self.framing()+sum(self.line_cost(line) for line in self.lines(end))
 
     def fit(self, end=None, limit=None, *, next_message=False):
-        return self._fit("view",end,limit,self.view_budget,self.byte_budget,next_message=next_message)
+        budgets = (self.view_budget,self.byte_budget)
+        total = self._fit("view",end,limit,*budgets,next_message=next_message)
+        self.checked_view_budgets = budgets if end is None else None
+        return total
 
     def _fit(self, table, end, limit, budget, byte_budget=None, *, next_message=False):
         byte_budget = self.byte_budget if byte_budget is None else byte_budget
-        rows = self.db.execute(f"""SELECT v.start,v.n,c.text,p.text FROM {table} v
+        event_raw = self.settings.compression_policy == "on_demand" and self.settings.summary_boundary == "event"
+        raw = "e.kind||': '||e.text" if event_raw else "NULL"
+        join = "LEFT JOIN events e ON v.n=1 AND e.id=v.start AND c.text IS NULL" if event_raw else ""
+        rows = self.db.execute(f"""SELECT v.start,v.n,c.text,p.text,{raw} FROM {table} v
             LEFT JOIN nodes c ON c.start=v.start AND c.n=v.n
             LEFT JOIN nodes p ON p.start=v.start AND p.n=v.n*2
+            {join}
             WHERE ? IS NULL OR v.start+v.n<=? ORDER BY v.start""",(end,end)).fetchall()
-        parts = [(start,n) for start,n,_,_ in rows]
+        parts = [(start,n) for start,n,_,_,_ in rows]
         nodes = {}
-        for start,n,current,parent in rows:
+        raw_leaves = {}
+        for start,n,current,parent,raw_text in rows:
             nodes[(start,n)] = current
             nodes[(start,n*2)] = parent
+            if raw_text is not None:
+                raw_leaves[start] = raw_text
         def node(start, n):
             key = (start,n)
             # A merge may expose a higher ancestor not present in the initial
@@ -422,12 +507,12 @@ class Store:
             start, n = part
             text = node(start, n)
             if text is None and n == 1 and self.settings.compression_policy == "on_demand":
-                text = self.leaf_source(start,raw=True)
+                text = raw_leaves[start] if start in raw_leaves else self.leaf_source(start,raw=True)
             line = self.address(start,n) + (" ".join(text.splitlines()) if text is not None else "(waiting)")
             return self.line_cost(line),size(line)+1
         costs = {part:cost(part) for part in parts}
         total = self.framing()+sum(value[0] for value in costs.values())
-        byte_total = 15+sum(value[1] for value in costs.values())
+        byte_total = HISTORY_WRAPPER_BYTES+sum(value[1] for value in costs.values())
         before,byte_before = total,byte_total
         T = self.unit_count() if end is None else end
         explicit = limit is not None
@@ -476,16 +561,26 @@ class Store:
         row = self.db.execute("SELECT value FROM meta WHERE key='view_epoch'").fetchone()
         return int(row[0]) if row else 0
 
-    def cache_head(self, key, text, split):
+    def cache_head(self, key, text, split, *, frontier=None, epoch=None):
         """Persist the chosen message boundary as well as the view it splits."""
         with self.lock, self.db:
             row = self.db.execute("SELECT value FROM meta WHERE key=?",(key,)).fetchone()
             saved = json.loads(row[0]) if row else {}
             head = sticky_head(saved.get("head") if saved.get("split") == split else None,text,split)
-            self.db.execute("INSERT OR REPLACE INTO meta VALUES (?,?)",(key,encoded({"head":head,"split":split})))
+            state = {"head":head,"split":split}
+            if frontier is not None:
+                current_epoch = self.view_epoch()
+                if epoch is not None and epoch != current_epoch:
+                    return head
+                epoch = current_epoch
+                if saved.get("epoch") == epoch and saved.get("split") == split and frontier < saved.get("frontier",0):
+                    return head
+                state.update(frontier=frontier,epoch=epoch)
+            if state != saved:
+                self.db.execute("INSERT OR REPLACE INTO meta VALUES (?,?)",(key,encoded(state)))
             return head
 
-    def compression_target(self, total, budget, key, trigger=1, minimum=15):
+    def compression_target(self, total, budget, key, trigger=1, minimum=HISTORY_WRAPPER_BYTES):
         row = self.db.execute("SELECT value FROM meta WHERE key=?",(key,)).fetchone()
         if row or total > budget*trigger:
             target = min(int(row[0]),max(minimum,budget//2)) if row else max(minimum,budget//2)
@@ -515,15 +610,23 @@ class Store:
             if not raw:
                 # Immutable leaf summaries let this cursor advance once per leaf,
                 # including when out-of-order completions fill a preceding gap.
-                while self.summary_completed_end < self.unit_count() and self.node(self.summary_completed_end,1) is not None:
-                    self.summary_completed_end += 1
+                if self.summary_completed_end is None or self.summary_completed_end < end and (
+                        self.node(self.summary_completed_end,1) is not None or self.db.execute(
+                            "SELECT 1 FROM hidden_units WHERE id=?",(self.summary_completed_end,)).fetchone()):
+                    table = "events" if self.settings.summary_boundary == "event" else "leaves"
+                    gap = self.db.execute(f"""SELECT e.id FROM {table} e
+                        LEFT JOIN nodes n ON n.start=e.id AND n.n=1
+                        LEFT JOIN hidden_units h ON h.id=e.id
+                        WHERE e.id>=? AND n.start IS NULL AND h.id IS NULL ORDER BY e.id LIMIT 1""",
+                        (self.summary_completed_end or 0,)).fetchone()
+                    self.summary_completed_end = gap[0] if gap else self.unit_count()
                 end = min(end,self.summary_completed_end)
             self._fit("summary_view",end,limit,budget,byte_budget)
             lines = self.lines(end,ids=False,raw=raw,summary=True)
             # A partial historical boundary can descend into finer children;
             # optional raw leaves can also dwarf the smaller context budget.
             # Keep a complete prefix of lines, never half a source or a gap.
-            kept,total,byte_total = [],self.framing(),15
+            kept,total,byte_total = [],self.framing(),HISTORY_WRAPPER_BYTES
             for line in lines:
                 total += self.line_cost(line)
                 byte_total += size(line)+1
@@ -554,18 +657,26 @@ class Store:
             target = max(self.framing(),int(self.view_budget*self.settings.compression_trigger))
             self.fit(end,target)
             unit = self.settings.chunk_limit
-            total = self.view_cost(end)
-            if size(self.render(end))+1 > self.byte_budget:
+            rows = self.view_rows("view",end,True)
+            lines = self.lines(end,raw=True,rows=rows)
+            view_cost,byte_cost = self.framing(),HISTORY_WRAPPER_BYTES
+            for line in lines:
+                view_cost += self.line_cost(line)
+                byte_cost += size(line)+1
+            total = view_cost
+            if byte_cost > self.byte_budget:
                 unit = "bytes"
-                target = max(15,int(self.byte_budget*self.settings.compression_trigger))
-                total = size(self.render(end))+1
+                target = max(HISTORY_WRAPPER_BYTES,int(self.byte_budget*self.settings.compression_trigger))
+                total = byte_cost
             if total <= target:
-                return self.view_cost(end)
+                return view_cost
             key = (end,self.view_budget,self.byte_budget,unit,self.settings.compression_trigger)
             if self.plan_key == key and self.db.execute("SELECT 1 FROM jobs LIMIT 1").fetchone():
-                return self.view_cost(end)
+                return view_cost
             self.plan_key = key
-            parts = [p for p in self.parts() if p[0]+p[1] <= end]
+            complete = [(start,n,text,missing) for start,n,text,missing in rows if start+n <= end]
+            parts = [(start,n) for start,n,_,_ in complete]
+            missing_sources = {}
             costs = {}
             pending = set(tuple(r) for r in self.db.execute("SELECT start,n FROM jobs"))
             limit = self.settings.summary_limit
@@ -576,19 +687,22 @@ class Store:
             reservation = limit.target if unit == self.settings.chunk_limit else limit.output_bytes
             def estimate(part):
                 return reservation+(0 if unit == "sentences" else address_cost(part))
-            for start,n in parts:
-                text = self.node(start,n)
+            for start,n,text,missing in complete:
                 if text is None:
                     text = self.leaf_source(start,raw=True)
                 costs[(start,n)] = text_cost((start,n),text)
+                if n == 1 and missing:
+                    missing_sources[(start,n)] = text
             # Pay for older leaves before merging. Account for queued work so a
             # notification does not keep scheduling unnecessary newer summaries.
             for part in parts:
                 if total <= target:
                     break
-                if part[1] != 1 or self.node(*part) is not None:
+                if part not in missing_sources:
                     continue
-                source = self.summary_source(part[0])
+                source = missing_sources[part]
+                if self.settings.summary_boundary != "event" or source.startswith(("tool: ","echo: ")):
+                    source = self.summary_source(part[0])
                 source_cost = text_cost(part,source)
                 projected = source_cost if limit.can_copy(source) else estimate(part)
                 if projected < costs[part] or part in pending:
@@ -617,22 +731,27 @@ class Store:
                 total -= saving
                 costs[parent] = parent_cost
                 frontier.merge(j,k,parent)
-            if (self.view_cost(end) > self.view_budget or size(self.render(end))+1 > self.byte_budget) and not self.db.execute("SELECT 1 FROM jobs LIMIT 1").fetchone():
-                for start,n in self.parts():
-                    if n == 1 and start < end and self.node(start,1) is None and not limit.can_copy(self.summary_source(start)):
+            if (view_cost > self.view_budget or byte_cost > self.byte_budget) and not self.db.execute(
+                    "SELECT 1 FROM jobs WHERE start+n<=? LIMIT 1",(end,)).fetchone():
+                for start,n in missing_sources:
+                    if not limit.can_copy(self.summary_source(start)):
                         self.require(start,1)
                         break
-            return self.view_cost(end)
+            return view_cost
 
     def save_node(self, start, n, text, metrics):
         with self.lock, self.db:
             self.db.execute("INSERT OR IGNORE INTO nodes VALUES (?,?,?,?)", (start,n,text,encoded(metrics)))
             self.db.execute("DELETE FROM jobs WHERE start=? AND n=?",(start,n))
             parent = start-start%(2*n)
-            if self.settings.compression_policy == "eager" and self.node(parent,n) is not None and self.node(parent+n,n) is not None and self.node(parent,2*n) is None:
+            eager = self.settings.compression_policy == "eager"
+            if eager and self.node(parent,n) is not None and self.node(parent+n,n) is not None and self.node(parent,2*n) is None and not self.db.execute(
+                    "SELECT 1 FROM hidden_units WHERE id>=? AND id<?",(parent,parent+2*n)).fetchone():
                 self.db.execute("INSERT OR IGNORE INTO jobs VALUES (?,?)",(parent,2*n))
-            if self.settings.compression_policy == "eager":
-                self.fit()
+            if eager:
+                if n == 1 or self.checked_view_budgets != (self.view_budget,self.byte_budget) or self.db.execute(
+                        "SELECT 1 FROM meta WHERE key IN ('view_target','view_byte_target') LIMIT 1").fetchone():
+                    self.fit()
             elif self.history_end is not None:
                 self.prepare(self.history_end)
 
@@ -641,62 +760,42 @@ class Store:
             self.db.execute("INSERT INTO attempts(start,n,date,metrics) VALUES (?,?,?,?)",
                             (start,n,time.time(),encoded(metrics)))
 
-    def ready_job(self, kind=None, skip=()):
+    def ready_job(self, kind=None, skip=(), *, end=None):
         with self.lock:
-            if kind != "parent":
-                for (first,) in self.db.execute("SELECT start FROM jobs WHERE n=1 ORDER BY start"):
-                    if (first,1) not in skip:
-                        event = self.event(first) if self.settings.summary_boundary == "event" else None
-                        return first, 1, self.leaf_source(first), event["kind"] if event else "turn"
-            if kind == "leaf":
-                return None
-            for start, n, a, b in self.db.execute("""
-                SELECT j.start,j.n,a.text,b.text FROM jobs j
-                JOIN nodes a ON a.start=j.start AND a.n=j.n/2
-                JOIN nodes b ON b.start=j.start+j.n/2 AND b.n=j.n/2
-                WHERE j.n>1 AND j.start+j.n<=?
-                ORDER BY j.start+j.n,j.n
-            """, (self.unit_count(),)):
-                if (start, n) not in skip:
-                    return start, n, a+"\n"+b, None
-            return None
+            return next(self.iter_ready_jobs(kind,skip,end),None)
 
     def ready_jobs(self, kind=None, skip=()):
         with self.lock:
-            out = []
-            if kind != "parent":
-                for (start,) in self.db.execute("SELECT start FROM jobs WHERE n=1 ORDER BY start"):
-                    if (start,1) not in skip:
-                        kind_name = self.event(start)["kind"] if self.settings.summary_boundary == "event" else "turn"
-                        out.append((start,1,self.leaf_source(start),kind_name))
-            if kind != "leaf":
-                end = self.unit_count()
-                for start,n,a,b in self.db.execute("""SELECT j.start,j.n,a.text,b.text FROM jobs j
-                    JOIN nodes a ON a.start=j.start AND a.n=j.n/2
-                    JOIN nodes b ON b.start=j.start+j.n/2 AND b.n=j.n/2
-                    WHERE j.n>1 AND j.start+j.n<=? ORDER BY j.start+j.n,j.n""",(end,)):
-                    if (start,n) not in skip:
-                        out.append((start,n,a+"\n"+b,None))
-            return out
+            return list(self.iter_ready_jobs(kind,skip))
 
-    def parents(self, i):
-        n = 2
-        while (i+1) % n == 0:
-            start = i+1-n
-            with self.lock:
-                if self.node(start,n) is None:
-                    a, b = self.node(start,n//2), self.node(start+n//2,n//2)
-                    if a is None or b is None:
-                        return
-                    yield start, n, a + "\n" + b
-            n *= 2
+    def iter_ready_jobs(self, kind, skip, end=None):
+        live_only = end is not None
+        end = self.unit_count() if end is None else end
+        if kind != "parent":
+            if self.settings.summary_boundary == "event":
+                table,source,role = "events","e.kind||': '||e.text","e.kind"
+            else:
+                table,source,role = "leaves","e.source","'turn'"
+            for start,text,job_role in self.db.execute(f"""SELECT j.start,{source},{role} FROM jobs j
+                JOIN {table} e ON e.id=j.start WHERE j.n=1 AND j.start<?
+                    AND (NOT ? OR j.start NOT IN (SELECT id FROM hidden_units)) ORDER BY j.start""",(end,live_only)):
+                if (start,1) not in skip:
+                    yield start,1,text,job_role
+        if kind != "leaf":
+            for start,n,a,b in self.db.execute("""SELECT j.start,j.n,a.text,b.text FROM jobs j
+                JOIN nodes a ON a.start=j.start AND a.n=j.n/2
+                JOIN nodes b ON b.start=j.start+j.n/2 AND b.n=j.n/2
+                WHERE j.n>1 AND j.start+j.n<=? AND (NOT ? OR NOT EXISTS (
+                    SELECT 1 FROM hidden_units WHERE id>=j.start AND id<j.start+j.n))
+                ORDER BY j.start+j.n,j.n""",(end,live_only)):
+                if (start,n) not in skip:
+                    yield start,n,a+"\n"+b,None
 
     def zoom(self, i, n, offset=0, limit=30000):
         with self.lock:
             if self.settings.summary_boundary == "user_turn" and n != 1:
                 raise ValueError("Original events use n=1; open summary ranges with unit=leaf")
-            if type(i) is not int or type(n) is not int or i < 0 or n < 1 or n & (n-1) or i % n or i+n > self.total:
-                raise ValueError("Require aligned id+n, n a power of two, within the log")
+            require_aligned_range(i,n,self.total,"Require aligned id+n, n a power of two, within the log")
             if n == 1:
                 event = self.event(i)
                 text = event["text"]
@@ -716,8 +815,7 @@ class Store:
 
     def zoom_leaf(self, i, n, offset=0, limit=128):
         with self.lock:
-            if type(i) is not int or type(n) is not int or i < 0 or n < 1 or n & (n-1) or i % n or i+n > self.unit_count():
-                raise ValueError("Require an aligned leaf id+n within the summary tree")
+            require_aligned_range(i,n,self.unit_count(),"Require an aligned leaf id+n within the summary tree")
             if self.settings.summary_boundary == "event":
                 return self.zoom(i,n,offset)
             if n > 1:
@@ -748,36 +846,110 @@ class Store:
                 "SELECT id,kind,substr(text,max(1,instr(lower(text),lower(?))-80),240) AS excerpt FROM events "
                 "WHERE id>? AND instr(lower(text),lower(?))>0 ORDER BY id LIMIT ?", (query,after,query,limit))]
 
+    def hide_rewound(self, connection, session, columns):
+        if "active" not in columns:
+            return False
+        has_counter = any(row[1] == "rewind_count" for row in connection.execute("PRAGMA table_info(sessions)"))
+        saved = self.db.execute("SELECT value FROM meta WHERE key='hermes_rewind_count'").fetchone()
+        counter = connection.execute("SELECT rewind_count FROM sessions WHERE id=?",(session,)).fetchone() if has_counter else None
+        count = str(counter[0] or 0) if counter else None
+        if saved and count == saved[0]:
+            return False
+        compacted = "AND coalesce(compacted,0)=0" if "compacted" in columns else ""
+        sources = set()
+        for archived in connection.execute(f"SELECT * FROM messages WHERE session_id=? AND active=0 {compacted}",(session,)):
+            row = dict(archived)
+            sources.add(f"row:{row['id']}")
+            for key,_,payload in hermes_tool_records(row):
+                sources.add(key)
+                # Older archives used the hook identity even for nonstandard calls.
+                if key.startswith("call-row:") and isinstance(payload,dict) and isinstance(payload.get("id"),str):
+                    sources.add("call:"+payload["id"])
+        changed = self.db.total_changes
+        self.db.executemany("INSERT OR IGNORE INTO hidden_events SELECT id FROM events WHERE source=?",
+                            ((key,) for key in sources))
+        rewound = self.db.total_changes != changed
+        if rewound:
+            self.rebuild_live_view()
+        if count is not None:
+            self.db.execute("INSERT OR REPLACE INTO meta VALUES ('hermes_rewind_count',?)",(count,))
+        return rewound
+
+    def rebuild_live_view(self):
+        # Preserve immutable addresses. Turn chunks touching a retired event
+        # and their suffix are resealed with new IDs from the surviving events.
+        if self.settings.summary_boundary == "event":
+            self.db.execute("INSERT OR IGNORE INTO hidden_units SELECT id FROM hidden_events")
+        else:
+            cut = self.db.execute("""SELECT min(l.id) FROM leaves l WHERE l.id NOT IN (SELECT id FROM hidden_units)
+                AND EXISTS (SELECT 1 FROM hidden_events WHERE id>=l.event_start AND id<l.event_stop)""").fetchone()[0]
+            if cut is not None:
+                self.db.execute("""INSERT OR IGNORE INTO hidden_units SELECT id FROM leaves WHERE id>(
+                    SELECT coalesce(max(l.id),-1) FROM leaves l JOIN events e ON e.id=l.event_stop-1
+                    WHERE l.id NOT IN (SELECT id FROM hidden_units) AND l.stop_offset=length(e.text) AND l.id<?)""",(cut,))
+        hidden = [row[0] for row in self.db.execute("SELECT id FROM hidden_units ORDER BY id")]
+        if not hidden:
+            return
+
+        def survivors(start, n):
+            index = bisect_left(hidden,start)
+            if index == len(hidden) or hidden[index] >= start+n:
+                yield start,n
+            elif n > 1 and (index+n > len(hidden) or hidden[index+n-1] != start+n-1):
+                yield from survivors(start,n//2)
+                yield from survivors(start+n//2,n//2)
+
+        existing = self.parts()
+        surviving = [part for start,n in existing for part in survivors(start,n)]
+        if existing == surviving:
+            return
+        self.db.execute("DELETE FROM view")
+        self.db.executemany("INSERT INTO view VALUES (?,?)",surviving)
+        self.db.execute("DELETE FROM jobs WHERE EXISTS (SELECT 1 FROM hidden_units WHERE id>=jobs.start AND id<jobs.start+jobs.n)")
+        self.db.execute("DELETE FROM meta WHERE key IN ('view_target','view_byte_target','summary_view_target',"
+                        "'summary_view_byte_target','main_cache_head','summary_cache_head','active_start')")
+        self.db.execute("INSERT OR REPLACE INTO meta VALUES ('view_epoch',?)",(str(self.view_epoch()+1),))
+
     def sync_hermes(self, home, session, before_row=None):
         dbpath = Path(home) / "state.db"
         if not dbpath.exists():
             return
-        with self.lock:
-            row = self.db.execute("SELECT value FROM meta WHERE key='cursor'").fetchone()
-            cursor = int(row[0]) if row else 0
         from hermes_state import SessionDB
-        conn = sqlite3.connect(dbpath.as_uri() + "?mode=ro", uri=True)
-        conn.row_factory = sqlite3.Row
-        try:
-            rows = conn.execute("SELECT * FROM messages WHERE session_id=? AND id>? ORDER BY id", (session,cursor))
-            for r in rows:
-                r = dict(r)
-                if before_row is not None and r["id"] >= before_row:
-                    break
-                role = r["role"]
-                content = SessionDB._decode_content(r["content"])
-                # Only visible conversation: native encrypted reasoning remains Hermes-owned.
-                if role in ("user","assistant") and visible(content):
-                    with self.lock:
-                        raw = self.db.execute("SELECT payload FROM raw_activity WHERE source=?",(f"row:{r['id']}",)).fetchone()
-                    self.append(f"row:{r['id']}", "user" if role == "user" else "talk",
-                                visible(content), json.loads(raw[0]) if raw else content, r["timestamp"])
-                calls = json.loads(r["tool_calls"]) if r.get("tool_calls") else []
-                for call in calls:
-                    self.append("call:"+call["id"], "tool", encoded(call["function"]), call["function"],r["timestamp"])
-                if role == "tool":
-                    self.append("result:"+r["tool_call_id"], "work" if r.get("tool_name")=="delegate_task" else "echo", visible(content), content,r["timestamp"])
-                with self.lock, self.db:
-                    self.db.execute("INSERT OR REPLACE INTO meta VALUES ('cursor',?)", (str(r["id"]),))
-        finally:
-            conn.close()
+        with self.lock, closing(sqlite3.connect(dbpath.as_uri()+"?mode=ro",uri=True)) as connection:
+            connection.row_factory = sqlite3.Row
+            connection.execute("BEGIN")
+            columns = {column[1] for column in connection.execute("PRAGMA table_info(messages)")}
+            row = self.db.execute("SELECT value FROM meta WHERE key='cursor'").fetchone()
+            cursor = last = int(row[0]) if row else 0
+            pending = self.total
+            with self.db:
+                rewound = self.hide_rewound(connection,session,columns)
+                rows = connection.execute("""SELECT * FROM messages WHERE session_id=? AND id>?
+                    AND (? IS NULL OR id<?) ORDER BY id""",(session,cursor,before_row,before_row))
+                for raw_row in rows:
+                    row = dict(raw_row)
+                    last,role = row["id"],row["role"]
+                    if row.get("active") == 0 and not row.get("compacted"):
+                        continue
+                    content = SessionDB._decode_content(row["content"])
+                    text = visible(content)
+                    date = row["timestamp"]
+                    if role in ("user","assistant") and text:
+                        source = f"row:{last}"
+                        raw = self.db.execute("SELECT payload FROM raw_activity WHERE source=?",(source,)).fetchone()
+                        pending += self.append_event(pending,source,"user" if role == "user" else "talk",
+                                                     text,json.loads(raw[0]) if raw else content,date) == pending
+                    for source,kind,payload in hermes_tool_records(row):
+                        if kind == "tool":
+                            pending += self.append_event(pending,source,kind,encoded(payload),payload,date) == pending
+                        else:
+                            pending += self.append_event(pending,source,kind,text,content,date) == pending
+                if last != cursor:
+                    self.db.execute("INSERT OR REPLACE INTO meta VALUES ('cursor',?)",(str(last),))
+            if rewound:
+                self.plan_key = None
+                self.summary_completed_end = None
+                self.checked_view_budgets = None
+            if pending != self.total:
+                self.total = pending
+                self.message_boundary()

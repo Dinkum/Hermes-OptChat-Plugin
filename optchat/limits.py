@@ -7,6 +7,16 @@ from dataclasses import dataclass
 # points and dots inside identifiers. A remaining fragment counts as a sentence.
 SENTENCE_END = re.compile(r'''[.!?]+["')\]”’»]*(?=\s|$)''')
 MAX_HISTORY_BYTES = 512000
+HISTORY_WRAPPER_BYTES = 15
+MAX_SENTENCE_SUMMARY_BYTES = 7680
+
+
+def framing(unit):
+    return 1 if unit == "sentences" else HISTORY_WRAPPER_BYTES
+
+
+def utf8_prefix(text, limit):
+    return text.encode("utf-8")[:max(0,limit)].decode("utf-8",errors="ignore")
 
 
 def measure(text, unit):
@@ -30,22 +40,31 @@ class SummaryLimit:
 
     @property
     def output_bytes(self):
-        # Characters can occupy four UTF-8 bytes. Sentences have no byte bound;
-        # reserve 400 bytes each for batch planning, then fit actual stored sizes.
+        # Reserve 400 bytes per sentence for batch planning. The separate
+        # storage ceiling still leaves room for unusually long sentences.
         return self.maximum if self.unit == "bytes" else self.target*(4 if self.unit == "characters" else 400)
 
     def measure(self, text):
         return measure(text,self.unit)
 
     def accepts(self, text):
-        return bool(text.strip()) and self.measure(text) <= self.maximum
+        return bool(text.strip()) and self.measure(text) <= self.maximum and self.fits_bytes(text)
+
+    @property
+    def byte_ceiling(self):
+        if self.unit == "sentences":
+            return MAX_SENTENCE_SUMMARY_BYTES
+        return MAX_HISTORY_BYTES//4
+
+    def fits_bytes(self, text):
+        return len(text.encode("utf-8")) <= self.byte_ceiling
 
     def can_copy(self, text):
-        return self.accepts(text) and len(text.encode("utf-8")) <= MAX_HISTORY_BYTES
+        return self.accepts(text)
 
     def clip(self, text):
         if self.unit == "bytes":
-            return text.encode("utf-8")[:self.target].decode("utf-8",errors="ignore")
+            return utf8_prefix(text,self.target)
         if self.unit == "characters":
             return text[:self.target]
         ends = list(SENTENCE_END.finditer(text))
@@ -59,7 +78,7 @@ class SummaryLimit:
         else:
             excerpt = self.clip(source)
         text = label+excerpt
-        return text.encode("utf-8")[:MAX_HISTORY_BYTES//4].decode("utf-8",errors="ignore").strip()
+        return utf8_prefix(text,min(self.byte_ceiling,MAX_HISTORY_BYTES//4)).strip()
 
     def prompt(self, prompt):
         if self.unit == "bytes":
@@ -76,6 +95,10 @@ class SummaryLimit:
         return scale+f"{action} into one line, in at most {self.target} {self.unit}{detail}:\n{source}"
 
     def feedback(self, text):
+        if not self.fits_bytes(text):
+            return (f"That line is {len(text.encode('utf-8'))} UTF-8 bytes. "
+                    f"Keep the rewrite under {self.byte_ceiling} bytes and within {self.target} {self.unit}. "
+                    "Rewrite the original source, preserving its essential facts and references.")
         tolerance = f" (accepted maximum {self.maximum})" if self.unit == "bytes" else ""
         return (f"That line is {self.measure(text)} {self.unit}; the target is {self.target}{tolerance}. "
                 "Rewrite the original source more concisely, preserving its essential facts and references.")

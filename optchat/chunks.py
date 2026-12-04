@@ -43,6 +43,7 @@ def turn_chunks(events, budget, tool_chars):
     """Prefer whole events and keep a tool call/result pair together when it fits."""
     pending = None
     group = []
+    group_bytes = 0
     def joined(parts):
         first,last = parts[0],parts[-1]
         return first[0],last[1],first[2],last[3],"\n".join(p[4] for p in parts)
@@ -60,9 +61,12 @@ def turn_chunks(events, budget, tool_chars):
         if pending is not None:
             yield [pending]
     for atom in atoms():
-        if group and size("\n".join(p[4] for p in group+atom)) > budget:
+        atom_bytes = sum(size(piece[4]) for piece in atom)+len(atom)-1
+        if group and group_bytes+1+atom_bytes > budget:
             yield joined(group)
             group = []
+            group_bytes = 0
+        group_bytes += bool(group)+atom_bytes
         group.extend(atom)
     if group:
         yield joined(group)

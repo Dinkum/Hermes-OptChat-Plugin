@@ -18,17 +18,27 @@ def pre_turn(session_id, turn_id, conversation_history, **kwargs):
 
 def pre_tool(session_id=None, tool_call_id=None, tool_name=None, args=None, **kwargs):
     engine = current(session_id)
-    if engine and tool_call_id:
-        engine.worker.store.sync_hermes(engine.home,engine.session)
-        payload = {"name":tool_name,"arguments":args}
-        engine.worker.store.append("call:"+tool_call_id,"tool",encoded(payload),payload)
+    worker = engine.worker if engine else None
+    if worker and tool_call_id:
+        store = worker.store
+        with store.lock:
+            if store.closed or worker.stop.is_set():
+                return
+            store.sync_hermes(engine.home,session_id)
+            payload = {"name":tool_name,"arguments":args}
+            store.append("call:"+tool_call_id,"tool",encoded(payload),payload)
 
 
 def post_tool(session_id=None, tool_call_id=None, tool_name=None, result=None, **kwargs):
     engine = current(session_id)
-    if engine and tool_call_id:
-        engine.worker.store.append("result:"+tool_call_id,"work" if tool_name=="delegate_task" else "echo",visible(result),result)
-        engine.worker.notify()
+    worker = engine.worker if engine else None
+    if worker and tool_call_id:
+        store = worker.store
+        with store.lock:
+            if store.closed or worker.stop.is_set():
+                return
+            store.append("result:"+tool_call_id,"work" if tool_name=="delegate_task" else "echo",visible(result),result)
+            worker.notify()
 
 
 def register(ctx):

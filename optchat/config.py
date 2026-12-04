@@ -1,5 +1,14 @@
 from dataclasses import dataclass
 import math
+from .limits import SummaryLimit, framing
+
+
+def config_section(value, name, expected=dict):
+    if value is None:
+        return expected()
+    if not isinstance(value,expected):
+        raise ValueError(f"OptChat configuration {name} must be a {expected.__name__}")
+    return value
 
 
 @dataclass(frozen=True)
@@ -58,17 +67,19 @@ class Settings:
         if self.batch_input_bytes < 1024 or self.batch_output_bytes < self.summary_bytes:
             raise ValueError("OptChat batch budgets must fit a summary and at least 1024 input bytes")
         if self.view_limit is not None:
-            framing = 1 if self.chunk_limit == "sentences" else 15
-            if type(self.view_limit) is not int or self.view_limit < 2*self.summary_limit.maximum+framing:
+            if type(self.view_limit) is not int or self.view_limit < self.history_floor:
                 raise ValueError("OptChat view_limit must be an integer with room for two summaries and framing in chunk_limit units")
+
+    @property
+    def history_floor(self):
+        return 2*self.summary_limit.maximum+framing(self.chunk_limit)
 
     def history_limit(self, reference_bytes):
         if self.view_limit is not None:
-            framing = 1 if self.chunk_limit == "sentences" else 15
-            return max(2*self.summary_limit.maximum+framing,self.view_limit*reference_bytes//self.view_bytes)
+            return max(self.history_floor,self.view_limit*reference_bytes//self.view_bytes)
         if self.chunk_limit == "bytes":
             return reference_bytes
-        return max(1,(reference_bytes*self.summary_limit.target+256)//512)
+        return max(self.history_floor,(reference_bytes*self.summary_limit.target+256)//512)
 
     @property
     def summary_bytes(self):
@@ -76,14 +87,14 @@ class Settings:
 
     @property
     def summary_limit(self):
-        from .limits import SummaryLimit
         target = self.summary_bytes if self.chunk_limit == "bytes" else 500 if self.chunk_limit == "characters" else 5
         return SummaryLimit(self.chunk_limit,target)
 
     @classmethod
     def load(cls):
         from hermes_cli.config import load_config_readonly
-        raw = (load_config_readonly() or {}).get("optchat", {})
+        cfg = config_section(load_config_readonly(),"root")
+        raw = config_section(cfg.get("optchat"),"optchat")
         unknown = set(raw) - set(cls.__dataclass_fields__)
         if unknown:
             raise ValueError(f"Unknown OptChat settings: {sorted(unknown)}")

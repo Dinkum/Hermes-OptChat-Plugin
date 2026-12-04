@@ -11,6 +11,7 @@ PAGE_BYTES = 10 * 1024 * 1024
 IMAGE_BYTES = 5 * 1024 * 1024
 PAGE_COUNT = 4
 WIRE_MIMES = {"image/png", "image/jpeg", "image/gif", "image/webp"}
+PERMANENT_IMAGE_ERRORS = {"NotAnImage","SourceTooLarge","SourceUnsafe","UnsupportedScheme","Unsupported image reference"}
 
 
 def sources(payload):
@@ -87,7 +88,8 @@ def capture(db, event_id, payload):
             data, mime = (image.data, image.mime) if image else (None, None)
             error = None if source else "Unsupported image reference"
         except Exception as exc:
-            data, mime, error = None, None, type(exc).__name__
+            error_name = type(exc).__name__
+            data,mime,error = None,None,error_name if error_name in PERMANENT_IMAGE_ERRORS else None
         # The original payload retains the reference; embedded/local bytes survive cache cleanup.
         db.execute("INSERT OR IGNORE INTO images VALUES (?,?,?,?,?)",
                    (event_id, ordinal, mime, data, error))
@@ -103,6 +105,8 @@ def page(store, event_id, offset):
         with store.lock:
             row = store.db.execute("SELECT mime,data,error FROM images WHERE event=? AND ordinal=?", (event_id, ordinal)).fetchone()
         mime, data, error = tuple(row) if row else (None, None, None)
+        if error not in PERMANENT_IMAGE_ERRORS:
+            error = None
         if data is None and error is None:
             try:
                 image = resolve(refs[ordinal])
@@ -111,7 +115,7 @@ def page(store, event_id, offset):
                 mime, data = image.mime, image.data
                 with store.lock, store.db:
                     store.db.execute("INSERT OR IGNORE INTO images VALUES (?,?,?,?,NULL)", (event_id, ordinal, mime, data))
-                    store.db.execute("UPDATE images SET mime=?,data=? WHERE event=? AND ordinal=? AND data IS NULL",
+                    store.db.execute("UPDATE images SET mime=?,data=?,error=NULL WHERE event=? AND ordinal=? AND data IS NULL",
                                      (mime, data, event_id, ordinal))
             except Exception as exc:
                 error = type(exc).__name__

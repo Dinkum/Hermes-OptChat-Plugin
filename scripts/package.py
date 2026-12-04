@@ -10,8 +10,9 @@ def build(root, destination):
     files = []
     for directory in ("optchat","scripts"):
         files.extend(p for p in (root/directory).rglob("*") if p.is_file()
-                     and "__pycache__" not in p.parts and p.suffix!=".pyc")
-    files.extend(root/name for name in ("README.md","LICENSE","config.example.yaml",".gitignore","install.py"))
+                     and "__pycache__" not in p.parts and p.suffix!=".pyc" and p.name!=".DS_Store")
+    files.extend(root/name for name in ("README.md","LICENSE","config.example.yaml",".gitignore","install.py",
+                                        "diagrams/memory-flow.gif"))
     files = sorted(files)
     contents = {}
     for path in files:

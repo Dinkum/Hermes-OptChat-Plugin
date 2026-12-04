@@ -13,8 +13,8 @@ from types import SimpleNamespace
 from agent.context_engine import ContextEngine
 
 from . import batch
-from .config import Settings
-from .store import VIEW_ACK, Store, encoded, size, visible
+from .config import Settings, config_section
+from .store import VIEW_ACK, Store, encoded, require_aligned_range, size, visible
 from .worker import Worker
 
 STATE = sys.modules.setdefault("_optchat_runtime", SimpleNamespace(engines={}, lock=threading.RLock()))
@@ -122,7 +122,7 @@ class HostSummary:
             api_mode = "codex_responses"
         return dict(provider=aux._fallback_provider_from_label(effective or provider),model=model,
                     base_url=str(getattr(client,"base_url","") or base_url or ""),api_mode=api_mode or "chat_completions",
-                    cache_scope=id(client))
+                    cache_scope=id(client), output_limit=getattr(client,"max_output_tokens",None))
 
     def plan(self, messages, destination):
         from agent.agent_runtime_helpers import configured_cache_ttl, plan_cache_sections_for_destination
@@ -131,20 +131,30 @@ class HostSummary:
         return planned
 
     def __call__(self, messages):
-        return self.call(messages,max(4096,self.settings.summary_bytes*8))
+        return self.call(messages,self.settings.summary_limit.output_bytes)
 
     def summarize_many(self, jobs, prompt):
-        output = sum(job.target_bytes+size(job.id)+64 for job in jobs)
-        return self.call(batch.messages(jobs,prompt),max(4096,output*8),structured=True)
+        return self.call(batch.messages(jobs,prompt),sum(map(batch.output_bytes,jobs)),structured=True)
 
-    def call(self, messages, max_tokens, structured=False):
+    def call(self, messages, output_bytes, structured=False):
         from agent.auxiliary_client import call_llm, _get_auxiliary_task_config
+        from agent.model_metadata import parse_available_output_tokens_from_error
         from agent.usage_pricing import normalize_usage, estimate_usage_cost
         with self.lock:
             if self.cancelled:
                 raise RuntimeError("OptChat summary worker is shutting down")
             runtime = self.runtime
         destination = self.destination(runtime)
+        # The JSON budget is a conservative byte-to-token estimate plus room
+        # for reasoning. Bound it even when the adapter exposes no model limit.
+        max_tokens = max(4096,min(16384,output_bytes+2048))
+        output_limit = destination.get("output_limit")
+        if not output_limit and destination.get("provider") and destination.get("model"):
+            from agent.models_dev import get_model_info
+            info = get_model_info(destination["provider"],destination["model"],allow_network=False)
+            output_limit = getattr(info,"max_output",None)
+        if type(output_limit) is int and output_limit > 0:
+            max_tokens = min(max_tokens,output_limit)
         planned = self.plan(messages,destination)
         route = {}
         extra = {"extra_body":{"response_format":{"type":"json_object"}}} if structured else {}
@@ -155,9 +165,17 @@ class HostSummary:
         written = self.begin_cache_write(key)
         success = False
         try:
-            response = call_llm(task="optchat_summary", messages=planned,
-                                main_runtime=runtime, max_tokens=max_tokens,
-                                timeout=self.settings.summary_timeout, route_info=route,**extra)
+            request = dict(task="optchat_summary",messages=planned,main_runtime=runtime,
+                           timeout=self.settings.summary_timeout,route_info=route,**extra)
+            try:
+                response = call_llm(**request,max_tokens=max_tokens)
+            except Exception as exc:
+                if getattr(exc,"status_code",None) not in (400,413,422):
+                    raise
+                available = parse_available_output_tokens_from_error(str(exc))
+                if not available or not 0 < available < max_tokens:
+                    raise
+                response = call_llm(**request,max_tokens=available)
             success = bool(response.choices[0].message.content) and (
                 route.get("provider"),route.get("model")) == (destination["provider"],destination["model"])
         finally:
@@ -168,7 +186,7 @@ class HostSummary:
         raw_usage = response.usage
         prompt_tokens = raw_usage.get("prompt_tokens") if isinstance(raw_usage,dict) else getattr(raw_usage,"prompt_tokens",None)
         native_input = raw_usage.get("input_tokens") if isinstance(raw_usage,dict) else getattr(raw_usage,"input_tokens",None)
-        provider = route.get("provider") or runtime["provider"]
+        provider = route.get("provider") or destination.get("provider") or runtime.get("provider")
         same_route = (route.get("provider"),route.get("model")) == (destination["provider"],destination["model"])
         mode = route.get("api_mode") or (destination["api_mode"] if same_route else "")
         # Some host adapters return Chat-shaped usage even for Anthropic routes.
@@ -176,7 +194,7 @@ class HostSummary:
         chat_usage = prompt_tokens is not None and native_input is None
         canonical = normalize_usage(raw_usage,provider="" if chat_usage else provider,
                                     api_mode="chat_completions" if chat_usage else mode)
-        model = getattr(response,"model",None) or route.get("model") or runtime["model"]
+        model = getattr(response,"model",None) or route.get("model") or destination.get("model") or runtime.get("model")
         # Stock Hermes can discard native Anthropic cache counters. Those fields
         # and any dependent price are unavailable; zero would claim a cache miss.
         native_cache = all((raw_usage.get(key) if isinstance(raw_usage,dict) else getattr(raw_usage,key,None)) is not None
@@ -236,9 +254,12 @@ class OptChatEngine(ContextEngine):
     def history_budget(self):
         # This byte reference seeds the selected-unit limit. The request guard
         # separately checks the assembled context against the model window.
-        if not self.context_length:
-            return self.settings.view_bytes
-        return min(self.settings.view_bytes,max(2*self.settings.summary_bytes+128,self.context_length*4//5))
+        reference = self.settings.view_bytes
+        if self.context_length:
+            reference = min(reference,max(2*self.settings.summary_bytes+128,self.context_length*4//5))
+        if self.settings.chunk_limit == "bytes":
+            reference = max(reference,self.settings.history_floor)
+        return reference
 
     def should_compress(self, prompt_tokens=None):
         return False
@@ -270,10 +291,12 @@ class OptChatEngine(ContextEngine):
         try:
             if self.config_error:
                 raise RuntimeError(self.config_error)
+            from .configure import check_compatibility
+            check_compatibility()
             # Validate ownership rather than silently run two history rewriting systems.
             from hermes_cli.config import load_config_readonly
-            cfg = load_config_readonly() or {}
-            memory = cfg.get("memory",{})
+            cfg = config_section(load_config_readonly(),"root")
+            memory = config_section(cfg.get("memory"),"memory")
             if memory.get("memory_enabled",True) or memory.get("user_profile_enabled",True) or memory.get("provider","none") not in ("none","", "default","builtin"):
                 raise RuntimeError("Set memory.memory_enabled=false, user_profile_enabled=false, provider=none for OptChat")
             store = Store(Path(home)/"optchat",session_id,self.history_budget(),self.settings)
@@ -328,8 +351,12 @@ class OptChatEngine(ContextEngine):
             query = visible(self.user_content)
             if isinstance(content,str) and isinstance(self.user_content,str) and content.endswith(query):
                 self.cut_offset = (None,len(content)-len(query))
-            elif isinstance(content,list) and isinstance(self.user_content,list) and content[:len(self.user_content)] == self.user_content:
-                self.cut_offset = (0,0)
+            elif isinstance(content,list) and isinstance(self.user_content,list):
+                admitted = self.user_content
+                hits = [k for k in range(len(content)-len(admitted)+1) if content[k:k+len(admitted)] == admitted]
+                if len(hits) != 1:
+                    raise RuntimeError("The current ask has no unambiguous content-block boundary")
+                self.cut_offset = (hits[0],0)
             elif isinstance(content,list) and isinstance(self.user_content,str):
                 # A large merged string can become text blocks. Require an
                 # unambiguous canonical suffix, before any wire-only injection.
@@ -381,7 +408,9 @@ class OptChatEngine(ContextEngine):
                 # from the already-flushed DB instead of trusting that merged carrier.
                 import sqlite3
                 with closing(sqlite3.connect((Path(self.home)/"state.db").as_uri()+"?mode=ro",uri=True)) as db:
-                    row = db.execute("SELECT id FROM messages WHERE session_id=? AND role='user' AND (? IS NULL OR id<=?) ORDER BY id DESC LIMIT 1",
+                    columns = {column[1] for column in db.execute("PRAGMA table_info(messages)")}
+                    active = "AND active=1" if "active" in columns else ""
+                    row = db.execute(f"SELECT id FROM messages WHERE session_id=? AND role='user' {active} AND (? IS NULL OR id<=?) ORDER BY id DESC LIMIT 1",
                                      (self.session,self.admission_row_id,self.admission_row_id)).fetchone()
                 if not row:
                     raise RuntimeError("Hermes did not persist the admitted user message")
@@ -402,6 +431,8 @@ class OptChatEngine(ContextEngine):
             systems = [copy.deepcopy(m) for m in request_messages if m.get("role") in ("system","developer")]
             if not systems:
                 systems = [{"role":"system","content":self.instructions()}]
+            elif isinstance(systems[0].get("content"),list):
+                systems[0]["content"].append({"type":"text","text":self.instructions()})
             else:
                 systems[0]["content"] = visible(systems[0].get("content"))+"\n\n"+self.instructions()
             # Preserve the assembled wire version (api_content, native reasoning, prefills)
@@ -502,10 +533,8 @@ class OptChatEngine(ContextEngine):
                     raise ValueError("Original events use n=1; use unit=leaf for summary ranges")
                 if args["n"] > 1:
                     start,n = args["id"],args["n"]
-                    if type(start) is not int or type(n) is not int or start < 0 or n & (n-1) or start % n or start+n > store.unit_count():
-                        raise ValueError("Require an aligned id+n within the summary tree")
-                    self.worker.ensure(start,n//2)
-                    self.worker.ensure(start+n//2,n//2)
+                    require_aligned_range(start,n,store.unit_count())
+                    self.worker.ensure_many(((start,n//2),(start+n//2,n//2)))
                 result = store.zoom_leaf(args["id"],args["n"],args.get("offset",0)) if unit == "leaf" else store.zoom(args["id"],args["n"],args.get("offset",0))
                 original = args["n"] == 1 and (unit == "event" or self.settings.summary_boundary == "event")
                 if original and (args.get("offset",0) == 0 or "image_offset" in args):
@@ -517,12 +546,18 @@ class OptChatEngine(ContextEngine):
                         text = encoded(result)
                         return {"_multimodal":True,"content":[{"type":"text","text":text}]+blocks,"text_summary":text}
             elif name == "optchat_date":
-                result = {"id":args["id"],"date":datetime.fromtimestamp(store.event(args["id"])["date"],timezone.utc).isoformat()}
+                event_id = args["id"]
+                if type(event_id) is not int or event_id < 0:
+                    raise ValueError("id must be a nonnegative integer")
+                result = {"id":event_id,"date":datetime.fromtimestamp(store.event(event_id)["date"],timezone.utc).isoformat()}
             elif name == "optchat_search":
                 query = args["query"]
                 if not isinstance(query,str) or not query:
                     raise ValueError("A nonempty literal query is required")
-                result = {"matches":store.search(query,args.get("after",-1))}
+                after = args.get("after",-1)
+                if type(after) is not int or after < -1:
+                    raise ValueError("after must be an integer of at least -1")
+                result = {"matches":store.search(query,after)}
             else:
                 raise ValueError("Unknown OptChat tool")
             return encoded(result)

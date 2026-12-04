@@ -6,6 +6,7 @@ import uuid
 from pathlib import Path
 
 import yaml
+from .config import config_section
 
 
 def check_compatibility():
@@ -15,23 +16,45 @@ def check_compatibility():
     from inspect import signature
     if not hasattr(ContextEngine,"select_context") or "incoming_message" not in signature(ContextEngine.select_context).parameters:
         raise RuntimeError("This Hermes version lacks the required context selection interface")
+    from agent import auxiliary_client, agent_runtime_helpers, memory_provider, model_metadata, models_dev, usage_pricing
+    from hermes_state import SessionDB
+    required = (
+        (auxiliary_client, ("call_llm", "scoped_runtime_main", "_resolve_task_provider_model",
+                            "_resolve_call_client", "_fallback_provider_from_label", "_get_auxiliary_task_config",
+                            "AnthropicAuxiliaryClient", "CodexAuxiliaryClient")),
+        (agent_runtime_helpers, ("plan_cache_sections_for_destination", "configured_cache_ttl")),
+        (memory_provider, ("spawn_context_thread",)),
+        (models_dev, ("get_model_info",)),
+        (model_metadata, ("parse_available_output_tokens_from_error",)),
+        (usage_pricing, ("normalize_usage","estimate_usage_cost")),
+        (SessionDB, ("_decode_content",)),
+    )
+    missing = [f"{module.__name__}.{name}" for module,names in required for name in names
+               if not callable(getattr(module,name,None))]
+    if missing:
+        raise RuntimeError("This Hermes version lacks required OptChat interfaces: "+", ".join(missing))
 
 
 def prepare_configuration(home, *, check_backup=True):
     check_compatibility()
     config = Path(home)/"config.yaml"
     raw = config.read_text() if config.exists() else ""
-    cfg = yaml.safe_load(raw) or {}
-    if cfg.get("context",{}).get("engine","compressor") not in ("compressor","optchat"):
+    cfg = config_section(yaml.safe_load(raw),"root")
+    for key in ("context","plugins","memory","compression","auxiliary","sessions"):
+        cfg[key] = config_section(cfg.get(key),key)
+    if cfg["context"].get("engine","compressor") not in ("compressor","optchat"):
         raise ValueError("This home already uses another context engine; choose a separate Hermes home")
-    enabled = cfg.setdefault("plugins",{}).setdefault("enabled",[])
+    plugins = cfg["plugins"]
+    enabled = plugins["enabled"] = config_section(plugins.get("enabled"),"plugins.enabled",list)
     if "optchat" not in enabled:
         enabled.append("optchat")
-    cfg.setdefault("context",{})["engine"] = "optchat"
-    cfg.setdefault("memory",{}).update(memory_enabled=False,user_profile_enabled=False,provider="none")
-    cfg.setdefault("compression",{}).update(enabled=False,idle_compact_after_seconds=0,proactive_prune_tokens=0)
-    cfg.setdefault("auxiliary",{}).setdefault("background_review",{})["enabled"] = False
-    cfg.setdefault("sessions",{})["max_resume_messages"] = 0
+    cfg["context"]["engine"] = "optchat"
+    cfg["memory"].update(memory_enabled=False,user_profile_enabled=False,provider="none")
+    cfg["compression"].update(enabled=False,idle_compact_after_seconds=0,proactive_prune_tokens=0)
+    auxiliary = cfg["auxiliary"]
+    auxiliary["background_review"] = config_section(auxiliary.get("background_review"),"auxiliary.background_review")
+    auxiliary["background_review"]["enabled"] = False
+    cfg["sessions"]["max_resume_messages"] = 0
     backup = config.with_name("config.before-optchat.yaml")
     if check_backup and config.exists() and backup.exists():
         raise FileExistsError(f"Preserve the existing backup {backup} before installation or setup")
