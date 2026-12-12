@@ -1,6 +1,5 @@
 """Native Hermes ContextEngine and activity observers, loaded through plugin discovery."""
 from .engine import OptChatEngine, STATE
-from .store import encoded, visible
 
 
 def current(session_id):
@@ -24,9 +23,8 @@ def pre_tool(session_id=None, tool_call_id=None, tool_name=None, args=None, **kw
         with store.lock:
             if store.closed or worker.stop.is_set():
                 return
-            store.sync_hermes(engine.home,session_id)
             payload = {"name":tool_name,"arguments":args}
-            store.append("call:"+tool_call_id,"tool",encoded(payload),payload)
+            store.observe_tool(engine.home,session_id,tool_call_id,"tool",payload)
 
 
 def post_tool(session_id=None, tool_call_id=None, tool_name=None, result=None, **kwargs):
@@ -37,7 +35,7 @@ def post_tool(session_id=None, tool_call_id=None, tool_name=None, result=None, *
         with store.lock:
             if store.closed or worker.stop.is_set():
                 return
-            store.append("result:"+tool_call_id,"work" if tool_name=="delegate_task" else "echo",visible(result),result)
+            store.observe_tool(engine.home,session_id,tool_call_id,"work" if tool_name=="delegate_task" else "echo",result)
             worker.notify()
 
 

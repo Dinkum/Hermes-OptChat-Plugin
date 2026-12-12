@@ -48,7 +48,7 @@ class SummaryLimit:
         return measure(text,self.unit)
 
     def accepts(self, text):
-        return bool(text.strip()) and self.measure(text) <= self.maximum and self.fits_bytes(text)
+        return self.fits_bytes(text) and bool(text.strip()) and self.measure(text) <= self.maximum
 
     @property
     def byte_ceiling(self):
@@ -70,8 +70,8 @@ class SummaryLimit:
         ends = list(SENTENCE_END.finditer(text))
         return text[:ends[self.target-1].end()] if len(ends) >= self.target else text
 
-    def fallback(self, source, address):
-        label = f"[summary unavailable; zoom {address}] "
+    def fallback(self, source, address, *, partial=False):
+        label = f"[incomplete summary; zoom {address}] " if partial else f"[summary unavailable; zoom {address}] "
         if self.unit in ("bytes","characters"):
             remaining = max(0,self.target-self.measure(label))
             excerpt = SummaryLimit(self.unit,remaining).clip(source)

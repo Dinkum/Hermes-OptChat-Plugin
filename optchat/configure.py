@@ -6,7 +6,8 @@ import uuid
 from pathlib import Path
 
 import yaml
-from .config import config_section
+from .config import Settings, config_section
+from .transcript import transcript_reader
 
 
 def check_compatibility():
@@ -17,7 +18,7 @@ def check_compatibility():
     if not hasattr(ContextEngine,"select_context") or "incoming_message" not in signature(ContextEngine.select_context).parameters:
         raise RuntimeError("This Hermes version lacks the required context selection interface")
     from agent import auxiliary_client, agent_runtime_helpers, memory_provider, model_metadata, models_dev, usage_pricing
-    from hermes_state import SessionDB
+    transcript_reader()
     required = (
         (auxiliary_client, ("call_llm", "scoped_runtime_main", "_resolve_task_provider_model",
                             "_resolve_call_client", "_fallback_provider_from_label", "_get_auxiliary_task_config",
@@ -27,7 +28,6 @@ def check_compatibility():
         (models_dev, ("get_model_info",)),
         (model_metadata, ("parse_available_output_tokens_from_error",)),
         (usage_pricing, ("normalize_usage","estimate_usage_cost")),
-        (SessionDB, ("_decode_content",)),
     )
     missing = [f"{module.__name__}.{name}" for module,names in required for name in names
                if not callable(getattr(module,name,None))]
@@ -40,6 +40,7 @@ def prepare_configuration(home, *, check_backup=True):
     config = Path(home)/"config.yaml"
     raw = config.read_text() if config.exists() else ""
     cfg = config_section(yaml.safe_load(raw),"root")
+    Settings.from_config(cfg)
     for key in ("context","plugins","memory","compression","auxiliary","sessions"):
         cfg[key] = config_section(cfg.get(key),key)
     if cfg["context"].get("engine","compressor") not in ("compressor","optchat"):

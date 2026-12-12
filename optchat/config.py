@@ -93,9 +93,15 @@ class Settings:
     @classmethod
     def load(cls):
         from hermes_cli.config import load_config_readonly
-        cfg = config_section(load_config_readonly(),"root")
+        return cls.from_config(load_config_readonly())
+
+    @classmethod
+    def from_config(cls, config):
+        cfg = config_section(config,"root")
         raw = config_section(cfg.get("optchat"),"optchat")
         unknown = set(raw) - set(cls.__dataclass_fields__)
         if unknown:
             raise ValueError(f"Unknown OptChat settings: {sorted(unknown)}")
+        if raw.get("batching") is False:
+            raise ValueError('Quote the YAML value in optchat.batching as "off", or use auto')
         return cls(**raw)

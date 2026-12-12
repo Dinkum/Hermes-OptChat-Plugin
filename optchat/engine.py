@@ -4,7 +4,6 @@ import json
 import sys
 import threading
 import time
-from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -14,7 +13,9 @@ from agent.context_engine import ContextEngine
 
 from . import batch
 from .config import Settings, config_section
+from .limits import HISTORY_WRAPPER_BYTES
 from .store import VIEW_ACK, Store, encoded, require_aligned_range, size, visible
+from .transcript import admission_row
 from .worker import Worker
 
 STATE = sys.modules.setdefault("_optchat_runtime", SimpleNamespace(engines={}, lock=threading.RLock()))
@@ -34,6 +35,16 @@ def has_cache_mark(value):
     if isinstance(value,dict):
         return "cache_control" in value or any(has_cache_mark(item) for item in value.values())
     return isinstance(value,list) and any(has_cache_mark(item) for item in value)
+
+
+def estimated_tokens(messages):
+    # Persistence-only fields such as absorbed row IDs never reach the provider.
+    wire = [{k:v for k,v in m.items() if not k.startswith("_")} for m in messages]
+    try:
+        from agent.model_metadata import estimate_messages_tokens_rough
+    except ImportError:
+        return size(encoded(wire))//3
+    return estimate_messages_tokens_rough(wire)
 
 
 class OptChatUnavailable(KeyboardInterrupt):
@@ -282,7 +293,7 @@ class OptChatEngine(ContextEngine):
         if not session_id:
             self.problem = "A durable Hermes session ID is required"
             return
-        if self.session == session_id and self.worker:
+        if (self.home,self.session) == key and self.worker:
             return
         if self.worker:
             self.on_session_end(self.session,[])
@@ -392,6 +403,45 @@ class OptChatEngine(ContextEngine):
                 tail[0]["content"][0]["text"] = tail[0]["content"][0]["text"][offset:]
         return [m for m in tail if m.get("role") not in ("system","developer")]
 
+    def history_messages(self, view, head):
+        if head:
+            return [{"role":"user","content":head},{"role":"assistant","content":VIEW_ACK},
+                    {"role":"user","content":view[len(head):]}]
+        return [{"role":"user","content":view}]
+
+    def select_history(self, working, budget_tokens):
+        store = self.worker.store
+        if self.view is not None:
+            return self.history_messages(self.view,self.cache_head)
+        row_id = admission_row(self.home,self.session,self.admission_row_id)
+        store.record_raw(f"row:{row_id}",self.user_content)
+        available = budget_tokens*9//10-estimated_tokens(working) if budget_tokens else None
+        if available is not None and available <= 0:
+            store.sync_hermes(self.home,self.session)
+            raise RuntimeError("The current instructions and working messages alone fill the model window. "
+                               "Shorten the current input or use a larger window.")
+        store.sync_hermes(self.home,self.session,before_row=row_id)
+        with store.lock:
+            event = store.db.execute("""SELECT id FROM events WHERE source IN (?,?)
+                AND id NOT IN (SELECT id FROM hidden_events)""",(f"row:{row_id}",f"accepted:{row_id}")).fetchone()
+            end = event[0] if event else store.count()
+        view = self.worker.settle(end)
+        store.start_turn(end)
+        head = store.cache_head("main_cache_head",view,self.settings.cache_split)
+        history = self.history_messages(view,head)
+        if available is not None and estimated_tokens(history) > available:
+            # Allow three bytes per token for dense text, plus the split and
+            # acknowledgment. Check the actual assembled request again below.
+            overhead = estimated_tokens(self.history_messages("x","x"))
+            ceiling = min(size(view)-1,3*(available-overhead))
+            if ceiling < HISTORY_WRAPPER_BYTES:
+                raise RuntimeError("No room for history alongside this turn. Use a larger context window.")
+            view = self.worker.wait_for_view(store.unit_end(end),ceiling)
+            head = store.cache_head("main_cache_head",view,self.settings.cache_split)
+            history = self.history_messages(view,head)
+        self.view,self.cache_head = view,head
+        return history
+
     def select_context(self, request_messages, *, conversation_messages=None, incoming_message=None, budget_tokens=0):
         try:
             if self.problem or not self.worker:
@@ -400,34 +450,6 @@ class OptChatEngine(ContextEngine):
             if self.turn is None:
                 raise RuntimeError("OptChat pre_llm_call hook is not loaded; enable the plugin")
             tail = self.working_tail(request_messages,conversation_messages,incoming_message)
-            if self.view is None:
-                # The pre_llm_call hook identifies the admitted user boundary even if its
-                # text repeats an older message or mid-turn steering adds another user.
-                # Hermes can merge adjacent replayed users AFTER pre_llm_call, carrying
-                # the oldest row's id into incoming_message. Resolve the admitted row
-                # from the already-flushed DB instead of trusting that merged carrier.
-                import sqlite3
-                with closing(sqlite3.connect((Path(self.home)/"state.db").as_uri()+"?mode=ro",uri=True)) as db:
-                    columns = {column[1] for column in db.execute("PRAGMA table_info(messages)")}
-                    active = "AND active=1" if "active" in columns else ""
-                    row = db.execute(f"SELECT id FROM messages WHERE session_id=? AND role='user' {active} AND (? IS NULL OR id<=?) ORDER BY id DESC LIMIT 1",
-                                     (self.session,self.admission_row_id,self.admission_row_id)).fetchone()
-                if not row:
-                    raise RuntimeError("Hermes did not persist the admitted user message")
-                row_id = row[0]
-                store.record_raw(f"row:{row_id}",self.user_content)
-                store.sync_hermes(self.home,self.session,before_row=row_id)
-                with store.lock:
-                    event = store.db.execute("SELECT id FROM events WHERE source=?", (f"row:{row_id}",)).fetchone() if row_id else None
-                    if event is None:
-                        end = store.count()
-                    else:
-                        end = event[0]
-                self.view = self.worker.settle(end)
-                store.start_turn(end)
-                self.cache_head = store.cache_head("main_cache_head",self.view,self.settings.cache_split)
-            store.sync_hermes(self.home,self.session)
-            self.worker.notify()
             systems = [copy.deepcopy(m) for m in request_messages if m.get("role") in ("system","developer")]
             if not systems:
                 systems = [{"role":"system","content":self.instructions()}]
@@ -435,29 +457,13 @@ class OptChatEngine(ContextEngine):
                 systems[0]["content"].append({"type":"text","text":self.instructions()})
             else:
                 systems[0]["content"] = visible(systems[0].get("content"))+"\n\n"+self.instructions()
-            # Preserve the assembled wire version (api_content, native reasoning, prefills)
-            # of every current-turn row; never touch the canonical transcript.
-            if self.cache_head:
-                # A message boundary after the view's stable head gives cache markers a place
-                # that survives the next turn's merges; Hermes marks the acknowledgment.
-                history = [{"role":"user","content":self.cache_head},{"role":"assistant","content":VIEW_ACK},
-                           {"role":"user","content":self.view[len(self.cache_head):]}]
-            else:
-                history = [{"role":"user","content":self.view}]
+            history = self.select_history(systems+tail,budget_tokens)
+            store.sync_hermes(self.home,self.session)
+            self.worker.notify()
             result = systems + history + tail
-            # Hermes merge carriers retain _absorbed_row_ids for persistence. Those
-            # private keys never reach the provider and are not working context.
-            if budget_tokens:
-                wire_projection = [{k:v for k,v in m.items() if not k.startswith("_")} for m in result]
-                try:
-                    from agent.model_metadata import estimate_messages_tokens_rough
-                    tokens = estimate_messages_tokens_rough(wire_projection)
-                except ImportError:
-                    tokens = size(encoded(wire_projection))//3
-                # Leave a tenth of the window for tool schemas and the reply.
-                if tokens > budget_tokens*9//10:
-                    raise RuntimeError(f"This turn's work fills the model's window (~{tokens} of {budget_tokens} tokens). "
-                                       "Everything so far is archived: send another message to continue from it")
+            if budget_tokens and estimated_tokens(result) > budget_tokens*9//10:
+                raise RuntimeError("This turn and its frozen history fill the model window. "
+                                   "Start another turn to compress completed work or use a larger window.")
             return result
         except Exception as exc:
             raise OptChatUnavailable("OptChat stopped this request: "+str(exc)) from exc
@@ -500,8 +506,10 @@ class OptChatEngine(ContextEngine):
              {"id":{"type":"integer","minimum":0},"n":{"type":"integer","minimum":1},"offset":{"type":"integer","minimum":0},
               "unit":{"type":"string","enum":["event","leaf"]},"image_offset":{"type":"integer","minimum":0}},["id","n"]),
             ("optchat_date","The date and time of message id.",{"id":{"type":"integer","minimum":0}},["id"]),
-            ("optchat_search","Find a literal substring in original messages; continue with after=last returned id.",
-             {"query":{"type":"string","minLength":1},"after":{"type":"integer","minimum":-1}},["query"])]
+            ("optchat_search","Find a literal substring in active original messages. Continue with after=last returned id. "
+             "Use include_retired=true to also search rewound history. Retired results no longer apply.",
+             {"query":{"type":"string","minLength":1},"after":{"type":"integer","minimum":-1},
+              "include_retired":{"type":"boolean"}},["query"])]
         return [{"name":name,"description":description,"parameters":{"type":"object","properties":props,"required":required,"additionalProperties":False}}
                 for name,description,props,required in specs]
 
@@ -557,7 +565,10 @@ class OptChatEngine(ContextEngine):
                 after = args.get("after",-1)
                 if type(after) is not int or after < -1:
                     raise ValueError("after must be an integer of at least -1")
-                result = {"matches":store.search(query,after)}
+                include_retired = args.get("include_retired",False)
+                if not isinstance(include_retired,bool):
+                    raise ValueError("include_retired must be a boolean")
+                result = {"matches":store.search(query,after,include_retired=include_retired)}
             else:
                 raise ValueError("Unknown OptChat tool")
             return encoded(result)
@@ -570,7 +581,7 @@ class OptChatEngine(ContextEngine):
             with self.worker.store.lock:
                 store = self.worker.store
                 try:
-                    history_bytes = size(store.render(store.history_end))
+                    history_bytes = size(self.view if self.view is not None else store.render(store.history_end))
                 except RuntimeError:
                     history_bytes = None
                 result.update(history_bytes=history_bytes,
